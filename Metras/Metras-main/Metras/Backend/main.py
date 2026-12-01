@@ -19,7 +19,7 @@ import os, json, re
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -765,6 +765,128 @@ CONTROL_PATTERNS = _rx(
     r"record|enforce|require)\w*\b(?: @W){0,5}? (?:passwords?|credentials?|identity|tokens?|sessions?|otp|sensitive|"
     r"confidential|personal data|permissions?|privileges?|unauthori[sz]ed|malicious|attacks?|intrusions?|breach\w*|"
     r"tamper\w*|vulnerabilit\w+|threats?)\b",
+)
+
+# ----------------------------------------------------------------------------
+# Posture-check extension (v2). Additional wording for each weakness family and
+# for safeguards. It only ADDS patterns; the original rules above are unchanged.
+# Added after Experiment 2 showed that the first rule set missed many weaknesses
+# written in everyday wording (for example "readable text" instead of "plaintext").
+# ----------------------------------------------------------------------------
+EXTRA_WEAKNESS_PATTERNS = {
+    "cleartext": _rx(
+        r"\b(?:ordinary|normal|regular|raw|simple|unformatted) text\b",
+        r"\bwithout (?:any )?(?:protection|safeguards?|being encrypted|security)\b",
+        r"\b(?:readable|human[- ]readable|unprotected) (?:form|text|format)\b",
+        r"\bin the clear\b",
+        r"\b(?:unsecured|unsecure|insecure|unprotected) (?:@W ){0,2}(?:connections?|channels?|network|protocol|transmission|link)\b",
+        r"\b(?:passwords?|credentials?|session ids?|tokens?|secrets?|api keys?)\b(?: @W){0,4} (?:in|into|via|through|as part of) "
+        r"(?:the |a )?(?:url|query string|web address|address bar)\b",
+    ),
+    "hardcoded_credentials": _rx(
+        r"\bsame (?:login|username|password|account|credentials?) (?:for|on|across) (?:every|each|all)\b",
+        r"\b(?:keep|store|put|place|embed|write|save|include)\w* (?:@W ){0,4}(?:keys?|passwords?|secrets?|credentials?|tokens?)\b(?: @W){0,2} (?:inside|in|within|into) (?:the )?(?:@W ){0,2}(?:source ?code|code|binary|program files?)\b",
+        r"\b(?:passwords?|credentials?|secrets?|api keys?|keys?|tokens?)\b(?: @W){0,6} (?:written|embedded|stored|included|placed|saved|kept|put|coded)"
+        r"(?: @W){0,2} (?:in|into|within) (?:the )?(?:@W ){0,2}(?:source ?code|code|binary|script|repository)\b",
+        r"\b(?:default|factory(?:[- ]set)?|preset|vendor) (?:@W ){0,2}(?:passwords?|credentials?)\b(?: @W){0,6} (?:is|are) the same\b",
+        r"\b(?:same|identical|common|shared) (?:@W ){0,2}(?:passwords?|credentials?) (?:for|on|across) (?:all|every|each)\b",
+        r"\b(?:default|factory|preset|vendor)(?:[- ]set)? (?:@W ){0,2}(?:passwords?|credentials?)\b(?: @W){0,6} (?:not|never) (?:be )?"
+        r"(?:forced|required|asked|prompted|obliged) to (?:change|replace|reset)\b",
+        r"\badmin/admin\b|\broot/root\b",
+    ),
+    "missing_authentication": _rx(
+        r"\b(?:without|with no|no) (?:any |a |the )?(?:@W )?(?:sign[- ]?in|log[- ]?in|login|credentials?|password)\b(?: required)?",
+        r"\b(?:anyone|everyone|any visitor|any person|unauthenticated (?:users|visitors))\b(?: @W){0,4} "
+        r"(?:can|may|shall be able to|is allowed to)\b(?: @W){0,4} (?:access|view|modify|edit|delete|change|manage|open)\b(?: @W){0,6} "
+        r"(?:admin\w*|management|console|panel|dashboard|configuration|settings|database|backups?)\b",
+        r"\b(?:admin\w*|management|console|panel|dashboard|database)\b(?: @W){0,6} (?:accessible|reachable|available|open|exposed) "
+        r"(?:@W ){0,2}(?:to|by|from) (?:anyone|everyone|the public|the internet|any user)\b",
+    ),
+    "missing_authorization": _rx(
+        r"\bany (?:signed|logged|registered)[- ]?(?:in )?(?:users?|customers?|members?)\b(?: @W){0,4} (?:download|view|read|access|open|edit|delete|see)\w*(?: @W){0,4} (?:all|every|any) (?:@W ){0,1}(?:other )?(?:users?|customers?|members?)\b",
+        r"\b(?:chang|edit|modif|alter|increment|guess|tamper)\w* (?:with )?(?:the |an? )?(?:@W ){0,2}(?:ids?|identifiers?|numbers?|"
+        r"parameters?|values?) in (?:the |a )?(?:url|web address|address bar|address|link|query string|request)\b",
+        r"\b(?:trust\w*|rely|relies|relying|based on|bases on|according to|determined by|decided by)\b(?: @W){0,6} "
+        r"(?:sent|supplied|provided|submitted|set|controlled|specified)(?: by| in)? (?:the )?(?:user|client|browser|request|requester|visitor)\b",
+        r"\b(?:rights|privileges?|permissions?|access|role|roles)\b(?: @W){0,6} (?:based on|from|according to|determined by) (?:a |an |the )?"
+        r"(?:@W ){0,2}(?:parameters?|values?|cookies?|headers?|fields?|flags?)\b(?: @W){0,4} (?:client|browser|user|request)\b",
+    ),
+    "injection": _rx(
+        r"\b(?:join\w*|combin\w*|merg\w*|glu\w*|add\w*|append\w*) (?:@W ){0,4}(?:strings?|text)\b(?: @W){0,6} (?:user|visitor|entered|typed|input|supplied)\w*",
+        r"\b(?:run|execut\w+|launch\w*|invok\w+)\b(?: @W){0,4} (?:commands?|command line|scripts?|code)\b(?: @W){0,4} (?:typed|entered|supplied|provided|submitted|sent) by (?:the )?(?:user|client|visitor)\b",
+        r"\b(?:without|no) (?:@W ){0,1}(?:cleaning|cleansing|checking|filtering|escaping|sanitising|sanitizing|screening)\b(?: @W){0,3} (?:the )?(?:text|input|data|content|field|message)s?\b",
+        r"\b(?:the )?text that the user types as (?:an? )?(?:operating system |os |shell |system )?command\b",
+        r"\b(?:sql|database|db) (?:quer(?:y|ies)|statements?)\b(?: @W){0,5} (?:by |using |through )?"
+        r"(?:concatenat\w+|string (?:concatenation|building|formatting)|appending)\b",
+        r"\b(?:concatenat\w+|appending)\b(?: @W){0,6} (?:user|users'?|client)\b(?: @W){0,3} (?:input|text|data|values?)\b",
+        r"\b(?:pass\w*|send\w*|feed\w*|insert\w*|put|use\w*|execut\w+|run\w*|build\w*)\b(?: @W){0,6} (?:user|client|visitor)[- ]"
+        r"(?:supplied|provided|entered|submitted|controlled)\b(?: @W){0,4} (?:to|into|in|as)(?: @W){0,3} (?:shell|command|query|statement|interpreter|eval)\b",
+        r"\b(?:system|shell|os|operating system) commands? (?:built|constructed|created|assembled|formed|composed) (?:from|using|with)\b",
+        r"\b(?:shown|displayed|rendered|output|echoed|printed|written)\b(?: @W){0,6} (?:exactly |just )?as (?:typed|entered|submitted|supplied|provided)\b",
+        r"\b(?:process\w*|pars\w*|resolv\w*|allow\w*|support\w*|enabl\w*|accept\w*)\b(?: @W){0,5} external (?:xml )?entit(?:y|ies)\b",
+        r"\bexternal (?:xml )?entit(?:y|ies)\b(?: @W){0,2} (?:enabled|allowed|resolved|processed|supported)\b",
+        r"\bxxe\b",
+    ),
+    "path_upload": _rx(
+        r"\b(?:upload\w*|attach\w*|submit\w*|post\w*|send\w*|accept\w*|allow\w*) (?:@W ){0,3}(?:executable|script|binary) (?:files?|types?|content)\b",
+        r"\bany (?:kind|sort|type) of files?\b",
+    ),
+    "brute_force_dos": _rx(
+        r"\bunlimited (?:@W ){0,2}(?:guesses|tries|attempts)\b",
+        r"\bno restrictions? on how many times\b",
+        r"\bas many (?:@W ){0,2}(?:attempts|passwords|times|tries|requests|guesses|codes|pins)\b",
+        r"\b(?:without|with no) (?:being |any )?(?:blocked|locked|limit\w*|restrict\w*|throttl\w*|delay\w*|lockout)\b",
+        r"\b(?:not|never) (?:limit|restrict|cap|throttle|block|lock)\w* (?:the )?(?:number|amount|rate|frequency) of "
+        r"(?:@W ){0,2}(?:attempts?|tries|requests?|logins?|guesses)\b",
+        r"\bno (?:limit|maximum|cap) (?:on|for) (?:the )?(?:number of |size of )?(?:@W ){0,2}(?:attempts?|requests?|uploads?|size)\b",
+    ),
+    "weak_credentials": _rx(
+        r"\bpasswords? (?:of|with) (?:one|1|a single|two|2|three|3) (?:letters?|characters?|digits?)\b",
+        r"\bpasswords? (?:can|may|could) be (?:any|empty|blank|anything)\b",
+        r"\b(?:choose|set|use|select|enter|accept|allow|permit|let)\w*(?: @W){0,4} any passwords?\b",
+        r"\bpasswords? (?:of |with )?(?:any|no|zero) (?:length|complexity|strength|characters?)\b",
+        r"\b(?:single|one)[- ](?:character|digit|letter) passwords?\b",
+        r"\b(?:single|one|only|publicly known|easily guessed|easy to guess|simple) (?:@W ){0,2}(?:security|secret|recovery) questions?\b",
+        r"\b(?:recover\w*|reset\w*)\b(?: @W){0,8} (?:by|with|using|via|through) (?:giving|providing|entering|stating|answering)?"
+        r"(?: @W){0,3} (?:date of birth|birth ?date|birthday|(?:security|secret) question)\b",
+    ),
+    "session_web": _rx(
+        r"\b(?:remain|stay|keep)\w* (?:@W ){0,1}(?:signed|logged)[- ]in (?:until|indefinitely|forever)\b",
+        r"\b(?:sessions?|tokens?|logins?|cookies?|credentials?)\b(?: @W){0,4} (?:valid|active|remain\w*|stay\w*|persist\w*|last\w*) "
+        r"(?:@W ){0,2}(?:indefinitely|forever|permanently|without (?:an )?expir\w+)\b",
+    ),
+    "logging_exposure": _rx(
+        r"\b(?:display|show|return|expos|reveal|print|output)\w* (?:@W ){0,6}(?:stack ?traces?|verbose errors?|debug (?:information|output|messages?)|"
+        r"internal error details?|database errors?|sql errors?)\b",
+        r"\b(?:display|show|return|expos|reveal|print|send)\w* (?:@W ){0,4}(?:database|sql|server|system|internal|detailed|technical|full) "
+        r"(?:error|exception)s?(?: (?:text|messages?|details?|information))?\b",
+        r"\b(?:logs?|log files?) (?:that |which )(?:shall |will |may |can )?(?:contain|include|show|expose) (?:@W ){0,3}"
+        r"(?:passwords?|credentials?|secrets?|tokens?|card numbers?|cvv|ssn)\b",
+        r"\b(?:audit|log|event) (?:files?|records?|trail|entries)\b(?: @W){0,3} (?:shall |will |must |should )?"
+        r"(?:record|store|contain|include|capture|keep|save)\w* (?:@W ){0,3}(?:passwords?|credentials?|card numbers?|cvv|secrets?|pins?)\b",
+    ),
+}
+for _rule in WEAKNESS_RULES:
+    _rule["patterns"] = _rule["patterns"] + EXTRA_WEAKNESS_PATTERNS.get(_rule["key"], [])
+
+CONTROL_PATTERNS += _rx(
+    r"\b(?:reject|refus|block|strip|discard|remov|filter out)\w*\b(?: @W){0,4} (?:script|html|malicious|harmful|dangerous|suspicious|unsafe|invalid|illegal)\b",
+    r"\b(?:not|never) (?:reveal|show|display|expose|disclose|leak|return)\w*(?: @W){0,3} (?:technical|internal|system|sensitive|stack|debug|error)\b",
+    r"\b(?:record|log|track|audit)\w* (?:@W ){0,2}(?:who|which users?)\b|\b(?:record|log|track|keep a record of)\w* (?:every|each|all) (?:@W ){0,2}(?:changes?|modifications?|access\w*|actions?|logins?|logouts?|events?)\b",
+    r"\block(?:s|ed)? (?:out )?(?:an? |the |that |user )?(?:account|user)s?\b",
+    r"\b(?:block|lock|suspend|disabl|temporar)\w*(?: @W){0,8} (?:after|following|upon) (?:@W ){0,3}(?:failed|wrong|incorrect|invalid|"
+    r"unsuccessful|repeated|\d+|two|three|four|five|six|several|multiple)\b",
+    r"\b(?:checked|verified|validated|filtered|screened|inspected) (?:@W ){0,4}(?:against|for) (?:an |the |a )?(?:expected|allowed|valid|permitted|"
+    r"approved|correct) (?:@W ){0,2}(?:format|type|values?|characters?|pattern)s?\b",
+    r"\b(?:format|type|length|range) checks?\b",
+    r"\b(?:signed|logged|timed)[- ]out automatically\b|\bautomatically (?:signed|logged|timed)[- ]out\b",
+    r"\b(?:end|terminat|clos|expir|invalidat|kill)\w* (?:the |a |each |any |user )*(?:@W )?(?:session|login)s?\b(?: @W){0,6} "
+    r"(?:inactiv\w*|idle|timeout|time out|no activity)\b",
+    r"\b(?:check|verif|validat|enforc|evaluat)\w*(?: @W){0,5} (?:access rights?|permissions?|privileges?|roles?|access level)\b",
+    r"\b(?:scan\w*|check\w*|inspect\w*|test\w*)\b(?: @W){0,4} (?:for )?(?:viruses|virus|malware|malicious (?:code|content|files?)|threats)\b",
+    r"\b(?:limited|restricted|constrained) to (?:@W ){0,3}(?:approved|allowed|permitted|whitelisted|safe|image|images|pdf|specific|listed) "
+    r"(?:@W ){0,2}(?:file|type|format|extension|images?)s?\b|\b(?:limited|restricted) to (?:image|images|pdf)\b",
+    r"\b(?:prepared|parameteri[sz]ed|bound) (?:statements?|quer(?:y|ies)|parameters?)\b|\bstored procedures?\b",
 )
 
 # Wording around a weakness that turns it into a prohibition, e.g. "must not store
@@ -1654,6 +1776,301 @@ def require_active_user(db, email, allowed_roles=None):
     if allowed_roles and role not in allowed_roles:
         raise HTTPException(status_code=403, detail="Your role is not allowed to perform this action.")
     return role
+
+
+# ============================================================================
+# 11b. API ENDPOINTS: SIGN-UP CHECK
+# ============================================================================
+# The sign-up page calls POST /signup/check BEFORE it creates a Firebase Auth
+# account. Browsers cannot read the 'users' collection while signed out (the
+# Firestore rules forbid it), so this check runs here with the Admin SDK.
+# It answers three questions, each with its own clear error message:
+#   1. is the address a well-formed email whose domain can receive mail?
+#   2. did an administrator register this email (a 'users' record exists)?
+#   3. is that account still active (not disabled by the administrator)?
+
+# Same shape as the check in the admin dashboard, slightly stricter: no
+# consecutive dots, no leading/trailing dot in the local part, alphabetic TLD.
+EMAIL_PATTERN = re.compile(
+    r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+    r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$"
+)
+
+# Very small in-memory rate limit per client IP (the service runs one instance),
+# so the endpoint cannot be used to test large lists of addresses.
+SIGNUP_CHECK_LIMIT = 20          # requests ...
+SIGNUP_CHECK_WINDOW = 600        # ... per 10 minutes per IP
+_signup_check_hits: Dict[str, List[float]] = {}
+
+
+class SignupCheckRequest(BaseModel):
+    email: str = Field(default="", max_length=320)
+
+
+def signup_error(status_code, code, message):
+    """Uniform error body for the sign-up check: {code, error}."""
+    return JSONResponse(status_code=status_code, content={"code": code, "error": message})
+
+
+def signup_rate_limited(client_ip):
+    """True when this IP has made too many sign-up checks recently."""
+    import time
+    now = time.time()
+    hits = [t for t in _signup_check_hits.get(client_ip, []) if now - t < SIGNUP_CHECK_WINDOW]
+    hits.append(now)
+    _signup_check_hits[client_ip] = hits
+    if len(_signup_check_hits) > 5000:      # keep memory bounded
+        for ip in [ip for ip, ts in _signup_check_hits.items() if not ts or now - ts[-1] >= SIGNUP_CHECK_WINDOW]:
+            _signup_check_hits.pop(ip, None)
+    return len(hits) > SIGNUP_CHECK_LIMIT
+
+
+def email_domain_can_receive_mail(domain):
+    """Return True / False / None (unknown) for 'can this domain receive email?'.
+
+    True  - the domain publishes a usable MX record (or, per RFC 5321, an A/AAAA record).
+    False - the domain does not exist, or explicitly refuses mail ("null MX").
+    None  - DNS could not be checked right now (timeout, no resolver); the caller
+            should not block the person, because the verification email is the
+            final proof that the mailbox exists.
+    """
+    try:
+        import dns.resolver
+        import dns.exception
+    except ImportError:
+        return None
+
+    resolver = dns.resolver.Resolver()
+    resolver.lifetime = 4.0
+    resolver.timeout = 2.0
+    try:
+        try:
+            answers = resolver.resolve(domain, "MX")
+            hosts = [str(r.exchange).rstrip(".") for r in answers]
+            if all(host == "" for host in hosts):   # RFC 7505 "null MX": domain accepts no mail
+                return False
+            return True
+        except dns.resolver.NoAnswer:
+            pass                                    # no MX record: fall back to A / AAAA
+        for record_type in ("A", "AAAA"):
+            try:
+                if len(resolver.resolve(domain, record_type)) > 0:
+                    return True
+            except dns.resolver.NoAnswer:
+                continue
+        return False
+    except dns.resolver.NXDOMAIN:
+        return False                                # the domain does not exist
+    except dns.exception.DNSException:
+        return None                                 # timeout / resolver trouble: not proof of anything
+
+
+@app.post("/signup/check")
+def signup_check(body: SignupCheckRequest, request: Request):
+    """POST /signup/check - may this email create an account?  (no sign-in required)
+
+    200 {"allowed": true}           the email is registered by an admin and active
+    400 invalid_email               not a valid email address
+    400 invalid_domain              the domain does not exist / cannot receive email
+    403 account_disabled            the administrator deactivated this account
+    404 not_registered              no administrator has registered this email
+    429 rate_limited                too many checks from this connection
+    503 service_unavailable         the user directory could not be read
+    """
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    if signup_rate_limited(client_ip):
+        return signup_error(429, "rate_limited", "Too many sign-up attempts. Please wait a few minutes and try again.")
+
+    email = (body.email or "").strip().lower()
+    if not email:
+        return signup_error(400, "invalid_email", "Please enter your email address.")
+    if not EMAIL_PATTERN.match(email):
+        return signup_error(400, "invalid_email", "This is not a valid email address. Please check it for typing mistakes (for example name@company.com).")
+
+    # 1) The domain must exist and be able to receive mail.
+    domain = email.rsplit("@", 1)[1]
+    if email_domain_can_receive_mail(domain) is False:
+        return signup_error(400, "invalid_domain", f"The email domain \"{domain}\" does not exist or cannot receive email. Please check the address and try again.")
+
+    # 2) An administrator must have registered this email first.
+    try:
+        db = get_firestore_client()
+        matches = list(db.collection("users").where("email", "==", email).limit(1).stream())
+    except HTTPException:
+        return signup_error(503, "service_unavailable", "Sign-up is temporarily unavailable. Please try again later.")
+    except Exception as exc:
+        print(f"[signup/check] could not read users: {exc}")
+        return signup_error(503, "service_unavailable", "Sign-up is temporarily unavailable. Please try again later.")
+
+    if not matches:
+        return signup_error(404, "not_registered", "This email has not been registered by your organization's administrator. Please ask your administrator to add you, then try again.")
+
+    # 3) The registered account must not have been disabled.
+    profile = matches[0].to_dict() or {}
+    if profile.get("isActive") is False:
+        return signup_error(403, "account_disabled", "Your account has been deactivated by your administrator. Please contact your administrator.")
+
+    return {"allowed": True}
+
+
+# ============================================================================
+# 11c. API ENDPOINTS: ADMIN - NOTIFY A NEWLY ADDED USER
+# ============================================================================
+# When the administrator adds a user, the admin dashboard calls
+# POST /admin/notify-user so the user receives an email saying they can now
+# sign up and sign in. Email is sent from here (never from the browser) because
+# the mail-server password must stay secret.
+#
+# Configuration (environment variables / Cloud Run secrets):
+#   SMTP_HOST       mail server, e.g. smtp.gmail.com
+#   SMTP_PORT       587 (STARTTLS, default) or 465 (SSL)
+#   SMTP_USER       mail account login
+#   SMTP_PASSWORD   mail account password / app password   (store as a secret)
+#   SMTP_FROM       sender address shown to the user (defaults to SMTP_USER)
+#   SMTP_FROM_NAME  sender name (default "METRAS")
+#   APP_BASE_URL    where the site is hosted, e.g. https://metras.web.app
+
+ROLE_LABELS = {"leader": "Team Leader", "team_member": "Team Member", "admin": "Administrator"}
+
+
+class NotifyUserRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+
+def smtp_settings():
+    """Return the mail settings, or None when email sending is not configured."""
+    host = os.getenv("SMTP_HOST", "").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "")
+    if not host or not user or not password:
+        return None
+    try:
+        port = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+    except ValueError:
+        port = 587
+    return {
+        "host": host, "port": port, "user": user, "password": password,
+        "from_address": os.getenv("SMTP_FROM", "").strip() or user,
+        "from_name": os.getenv("SMTP_FROM_NAME", "").strip() or "METRAS",
+    }
+
+
+def build_invitation_email(name, to_email, role, base_url):
+    """Return (subject, plain_text, html) for the 'you can now sign up' email."""
+    import html as html_lib
+    base = (base_url or "https://metras.web.app").rstrip("/")
+    signup_url = f"{base}/pages/signup.html"
+    login_url = f"{base}/pages/login.html"
+    role_label = ROLE_LABELS.get(role, "user")
+    display_name = (name or "").strip() or "there"
+    subject = "You have been added to METRAS - activate your account"
+
+    text = (
+        f"Hello {display_name},\n\n"
+        f"Your organization's administrator has added you to METRAS as a {role_label}. "
+        "You can now create your account:\n\n"
+        f"1. Open the Sign Up page: {signup_url}\n"
+        f"2. Enter this email address ({to_email}) and choose a password.\n"
+        "3. Check your inbox for a verification email and click the link in it.\n"
+        f"4. Sign in here: {login_url}\n\n"
+        "You must sign up with this exact email address. If you were not expecting this "
+        "message, you can ignore it or contact your administrator.\n\n"
+        "METRAS - AI-powered requirements risk analysis\n"
+    )
+
+    esc = html_lib.escape
+    page = (
+        '<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:auto;color:#1b1f2a;line-height:1.55">'
+        '<h2 style="margin:0 0 12px">Welcome to METRAS</h2>'
+        f"<p>Hello {esc(display_name)},</p>"
+        f"<p>Your organization's administrator has added you to METRAS as a <strong>{esc(role_label)}</strong>. "
+        "You can now create your account.</p>"
+        "<ol>"
+        f'<li>Open the <a href="{esc(signup_url)}">Sign Up page</a>.</li>'
+        f"<li>Enter this email address (<strong>{esc(to_email)}</strong>) and choose a password.</li>"
+        "<li>Check your inbox for a verification email and click the link in it.</li>"
+        f'<li>Then <a href="{esc(login_url)}">sign in</a>.</li>'
+        "</ol>"
+        f'<p><a href="{esc(signup_url)}" style="display:inline-block;background:#4f46e5;color:#fff;'
+        'padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Activate my account</a></p>'
+        '<p style="color:#6b7280;font-size:13px">You must sign up with this exact email address. '
+        "If you were not expecting this message, you can ignore it or contact your administrator.</p>"
+        "</div>"
+    )
+    return subject, text, page
+
+
+def send_email_smtp(settings, to_email, subject, text, html_body):
+    """Send one multipart email through the configured SMTP server."""
+    import smtplib, ssl
+    from email.message import EmailMessage
+    from email.utils import formataddr
+
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = formataddr((settings["from_name"], settings["from_address"]))
+    message["To"] = to_email
+    message.set_content(text)
+    message.add_alternative(html_body, subtype="html")
+
+    context = ssl.create_default_context()
+    if settings["port"] == 465:
+        with smtplib.SMTP_SSL(settings["host"], settings["port"], timeout=20, context=context) as server:
+            server.login(settings["user"], settings["password"])
+            server.send_message(message)
+    else:
+        with smtplib.SMTP(settings["host"], settings["port"], timeout=20) as server:
+            server.starttls(context=context)
+            server.login(settings["user"], settings["password"])
+            server.send_message(message)
+
+
+@app.post("/admin/notify-user")
+def notify_user(body: NotifyUserRequest, authorization: str | None = Header(default=None)):
+    """POST /admin/notify-user - email a registered user that they can now sign up.
+
+    Only an administrator may call it, and only for an email that already has a
+    'users' record, so it cannot be used to send mail to arbitrary addresses.
+
+    200 {"sent": true}     the email was handed to the mail server
+    401 / 403              missing token / caller is not an administrator
+    404                    that email is not registered
+    409                    the account is deactivated (enable it first)
+    502                    the mail server refused or could not be reached
+    503                    email sending is not configured on the server
+    """
+    db = get_firestore_client()
+    _, caller_email = verify_firebase_user(authorization)
+    require_active_user(db, caller_email, allowed_roles=["admin"])
+
+    to_email = body.email.strip().lower()
+    matches = list(db.collection("users").where("email", "==", to_email).limit(1).stream())
+    if not matches:
+        raise HTTPException(status_code=404, detail="This email is not registered, so no message was sent.")
+    profile = matches[0].to_dict() or {}
+    if profile.get("isActive") is False:
+        raise HTTPException(status_code=409, detail="This account is deactivated. Enable it before sending the invitation.")
+
+    settings = smtp_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Email sending is not set up on the server (SMTP_HOST, SMTP_USER and SMTP_PASSWORD are missing).",
+        )
+
+    subject, text, html_body = build_invitation_email(
+        profile.get("name"), to_email, profile.get("role"), os.getenv("APP_BASE_URL", "")
+    )
+    try:
+        send_email_smtp(settings, to_email, subject, text, html_body)
+    except Exception as exc:
+        print(f"[notify-user] sending to {to_email} failed: {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="The email could not be sent (the mail server rejected the request or is unreachable).",
+        ) from exc
+    return {"sent": True}
 
 
 # ============================================================================
